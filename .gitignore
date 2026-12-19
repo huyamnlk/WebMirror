@@ -1,0 +1,29 @@
+# Maven build output
+target/
+dependency-reduced-pom.xml
+
+# Runtime data, mirrors, exports, and logs
+var/data/
+var/mirrors/
+var/exports/
+var/logs/
+!var/**/.gitkeep
+*.part
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.log
+
+# Temporary local crawl output
+mirror/
+demo_mirror/
+
+# IDE & OS files
+.idea/
+*.iml
+.vscode/
+.classpath
+.project
+.settings/
+.DS_Store
+Thumbs.db
