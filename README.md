@@ -17,7 +17,7 @@
 | Lưu trữ & Checkpoint | `org.xerial:sqlite-jdbc` | `3.47.1.0` | SQLite WAL cho `jobs.sqlite` và `.webmirror_checkpoint.sqlite` (`raw_sources`) |
 | Nhật ký (Logging) | `org.slf4j:slf4j-api` & `slf4j-simple` | `2.0.16` | Ghi log thống nhất trên console/ứng dụng |
 | Kiểm chứng Lớp 2 | `com.microsoft.playwright:playwright` | `1.49.0` | Kiểm chứng trình duyệt headless cô lập origin (tùy chọn) |
-| Kiểm thử tự động | `org.junit.jupiter:junit-jupiter` | `5.11.4` | 19 bài kiểm thử Unit, Integration, Advanced, Resilience & GUI |
+| Kiểm thử tự động | `org.junit.jupiter:junit-jupiter` | `5.11.4` | 23 bài kiểm thử Unit, Integration, Advanced, Resilience & GUI |
 
 > **Ghi chú kỹ thuật trung thực**: Ứng dụng sử dụng `java.net.http.HttpClient` và `com.sun.net.httpserver.HttpServer` chuẩn của JDK 21, không tự cài đặt giao thức HTTP/TCP/TLS trên `Socket`/`ServerSocket` thuần. Chi tiết phân tách giữa thuật toán tự xây dựng và thư viện bên thứ ba xem tại [docs/architecture.md](docs/architecture.md).
 
@@ -68,7 +68,7 @@ Mở PowerShell tại thư mục gốc của dự án `WebMirror` và thực hi�
    .\scripts\run-cli.ps1 benchmark
    ```
 
-7. **Chạy toàn bộ 19 bài kiểm thử JUnit 5**:
+7. **Chạy toàn bộ 23 bài kiểm thử JUnit 5**:
    ```powershell
    .\scripts\test.ps1
    ```
@@ -124,7 +124,7 @@ WebMirror/
 │   │       ├── logging.properties
 │   │       └── simplelogger.properties
 │   └── test/
-│       ├── java/vn/edu/webmirror/    # 19 bài kiểm thử JUnit 5 (Unit, Integration, Advanced, Resilience & GUI)
+│       ├── java/vn/edu/webmirror/    # 23 bài kiểm thử JUnit 5 (Unit, Integration, Advanced, Resilience & GUI)
 │       └── resources/fixtures/       # sample-page.html
 ├── scripts/                          # build.ps1, test.ps1, run-app.ps1, run-server.ps1, run-cli.ps1, run-demo.ps1
 ├── docs/                             # Tài liệu cài đặt, kiến trúc, API, hướng dẫn, kiểm thử, demo, bảo vệ, chuyển đổi

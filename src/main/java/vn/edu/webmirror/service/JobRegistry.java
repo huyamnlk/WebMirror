@@ -192,6 +192,17 @@ public class JobRegistry implements AutoCloseable {
         }
     }
 
+    public boolean delete(String jobId) {
+        synchronized (lock) {
+            try (PreparedStatement ps = conn.prepareStatement("DELETE FROM jobs WHERE job_id = ?")) {
+                ps.setString(1, jobId);
+                return ps.executeUpdate() > 0;
+            } catch (SQLException e) {
+                throw new RuntimeException("Lỗi xóa tác vụ " + jobId + " khỏi SQLite", e);
+            }
+        }
+    }
+
     public List<JobRecord> listAll() {
         synchronized (lock) {
             List<JobRecord> list = new ArrayList<>();

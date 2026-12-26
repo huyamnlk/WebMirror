@@ -52,6 +52,7 @@ public class WebMirrorFrame extends JFrame {
     private final JSpinner maxPagesSpinner = new JSpinner(new SpinnerNumberModel(100, 1, 1000, 10));
     private final JSpinner maxSizeMbSpinner = new JSpinner(new SpinnerNumberModel(10, 1, 100, 1));
     private final JTextField cdnHostsField = new JTextField();
+    private final JCheckBox allowExternalAssetsCheck = new JCheckBox("Tự động tải ảnh & tài nguyên CDN", true);
     private final JCheckBox respectRobotsCheck = new JCheckBox("Tôn trọng robots.txt", true);
     private final JButton startBtn = new JButton("Bắt đầu thu thập");
 
@@ -59,6 +60,8 @@ public class WebMirrorFrame extends JFrame {
     private final DefaultListModel<JobRecord> jobListModel = new DefaultListModel<>();
     private final JList<JobRecord> jobList = new JList<>(jobListModel);
     private final JButton refreshJobsBtn = new JButton("Làm mới");
+    private final JButton selectDeleteBtn = new JButton("Chọn xóa...");
+    private final JButton deleteAllBtn = new JButton("Xóa tất cả");
 
     // Right: Banner lỗi + Thông tin tác vụ
     private final JLabel errorBanner = new JLabel();
@@ -203,6 +206,16 @@ public class WebMirrorFrame extends JFrame {
         gc.gridwidth = 2;
         formPanel.add(gridParams, gc);
 
+        gc.gridx = 0;
+        gc.gridy = row++;
+        gc.gridwidth = 2;
+        allowExternalAssetsCheck.setToolTipText(
+                "Tự động tải ảnh, CSS, JS, font từ mọi CDN ngoài (*). Bỏ chọn để chỉ tải theo CDN allowlist."
+        );
+        cdnHostsField.setEnabled(!allowExternalAssetsCheck.isSelected());
+        cdnHostsField.setToolTipText("Nhập tên miền CDN cách nhau bởi dấu phẩy (hỗ trợ wildcard *.domain.com hoặc *)");
+        formPanel.add(allowExternalAssetsCheck, gc);
+
         gc.gridwidth = 1;
         addLabeledRow(formPanel, gc, row++, "CDN allowlist (dấu phẩy):", cdnHostsField);
 
@@ -219,7 +232,15 @@ public class WebMirrorFrame extends JFrame {
         jobList.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         jobList.setCellRenderer(new JobListCellRenderer());
         listPanel.add(new JScrollPane(jobList), BorderLayout.CENTER);
-        listPanel.add(refreshJobsBtn, BorderLayout.SOUTH);
+
+        JPanel listActions = new JPanel(new GridLayout(1, 3, 4, 0));
+        selectDeleteBtn.setToolTipText("Chọn chính xác từng tác vụ muốn xóa tận gốc và giữ lại các tác vụ khác");
+        deleteAllBtn.setToolTipText("Xóa sạch toàn bộ lịch sử tác vụ, thư mục bản sao trong var/mirrors và tệp ZIP");
+        deleteAllBtn.setForeground(new Color(185, 28, 28));
+        listActions.add(refreshJobsBtn);
+        listActions.add(selectDeleteBtn);
+        listActions.add(deleteAllBtn);
+        listPanel.add(listActions, BorderLayout.SOUTH);
 
         left.add(listPanel, BorderLayout.CENTER);
         return left;
@@ -336,8 +357,13 @@ public class WebMirrorFrame extends JFrame {
     }
 
     private void wireEvents() {
+        allowExternalAssetsCheck.addActionListener(e ->
+                cdnHostsField.setEnabled(!allowExternalAssetsCheck.isSelected())
+        );
         startBtn.addActionListener(e -> handleCreateJob());
         refreshJobsBtn.addActionListener(e -> loadJobs(false));
+        selectDeleteBtn.addActionListener(e -> handleSelectiveDeleteDialog());
+        deleteAllBtn.addActionListener(e -> handleDeleteAllJobs());
         jobList.addListSelectionListener(e -> {
             if (!e.getValueIsAdjusting()) {
                 JobRecord sel = jobList.getSelectedValue();
@@ -407,7 +433,9 @@ public class WebMirrorFrame extends JFrame {
         req.delay = ((Number) delaySpinner.getValue()).doubleValue();
         req.maxPages = ((Number) maxPagesSpinner.getValue()).intValue();
         req.maxSizeBytes = ((Number) maxSizeMbSpinner.getValue()).longValue() * 1024L * 1024L;
-        req.allowedAssetHosts = parseCommaHosts(cdnHostsField.getText());
+        req.allowedAssetHosts = allowExternalAssetsCheck.isSelected()
+                ? List.of("*")
+                : parseCommaHosts(cdnHostsField.getText());
         req.respectRobots = respectRobotsCheck.isSelected();
 
         clearError();
@@ -433,10 +461,19 @@ public class WebMirrorFrame extends JFrame {
             }
             if (selIdx >= 0) {
                 jobList.setSelectedIndex(selIdx);
+                JobRecord refreshed = jobs.get(selIdx);
+                if (currentDetail == null
+                        || !Objects.equals(currentDetail.status, refreshed.status)
+                        || !Objects.equals(currentDetail.phase, refreshed.phase)) {
+                    loadJobDetail(prevSelected);
+                }
             } else if (selectFirstIfNone && !jobs.isEmpty()) {
                 jobList.setSelectedIndex(0);
                 selectJob(jobs.get(0).jobId);
+            } else if (jobs.isEmpty()) {
+                resetDetailView();
             }
+            updateControlStates();
         }, this::showError);
     }
 
@@ -484,6 +521,13 @@ public class WebMirrorFrame extends JFrame {
 
         if (detail.latestProgress != null) {
             applyProgressStats(detail.latestProgress);
+            if (manifest != null && manifest.summary != null && manifest.summary.elapsedSeconds > 0) {
+                statElapsed.setValueText(manifest.summary.elapsedSeconds + "s");
+            } else if (detail.summary != null && detail.summary.get("elapsed_seconds") != null) {
+                statElapsed.setValueText(detail.summary.get("elapsed_seconds") + "s");
+            } else {
+                statElapsed.setValueText("-");
+            }
         } else if (manifest != null && manifest.summary != null) {
             ManifestData.ManifestSummary s = manifest.summary;
             statDiscovered.setValueText(String.valueOf(allEntries.size()));
@@ -506,25 +550,46 @@ public class WebMirrorFrame extends JFrame {
             statElapsed.setValueText(el != null ? el + "s" : "-");
         }
 
-        List<ManifestEntry> essentialMissing = allEntries.stream()
-                .filter(e -> ("failed".equals(e.getStatus()) || "skipped".equals(e.getStatus()))
-                        && Set.of("css", "js", "image", "font").contains(e.getResourceType()))
+        List<ManifestEntry> retryableOrSkippedAssets = allEntries.stream()
+                .filter(e -> {
+                    boolean isAsset = Set.of("css", "js", "image", "font").contains(e.getResourceType())
+                            || ("failed".equals(e.getStatus()) && e.getDepth() == null);
+                    if (!isAsset) return false;
+                    if ("skipped".equals(e.getStatus())) return true;
+                    if ("failed".equals(e.getStatus())) {
+                        Integer code = e.getHttpStatus();
+                        // Chỉ cảnh báo retry cho lỗi mạng tạm thời / timeout / 429 / 5xx;
+                        // tài nguyên 404/410 chết từ máy chủ gốc đã được LinkRewriter trung hòa an toàn.
+                        return code == null || code == 429 || code >= 500;
+                    }
+                    return false;
+                })
                 .toList();
         boolean isRunning = "running".equals(detail.status) || "stopping".equals(detail.status);
-        if (!isRunning && !essentialMissing.isEmpty()) {
+        boolean verifyPassed = detail.verifyReport != null && detail.verifyReport.passedOfflineAssets;
+        boolean verifyFailed = detail.verifyReport != null && !detail.verifyReport.passedOfflineAssets;
+        boolean hasUnmirroredCdn = allEntries.stream()
+                .anyMatch(e -> "skipped".equals(e.getStatus())
+                        && Set.of("css", "js", "image", "font").contains(e.getResourceType()));
+        if (!isRunning && (verifyFailed || (!verifyPassed && !retryableOrSkippedAssets.isEmpty()) || hasUnmirroredCdn)) {
             StringBuilder sb = new StringBuilder();
-            sb.append("Còn ").append(essentialMissing.size())
-                    .append(" tài nguyên hiển thị (CSS/JS/ảnh/font) chưa tải cục bộ:\n");
-            for (int i = 0; i < Math.min(5, essentialMissing.size()); i++) {
-                ManifestEntry item = essentialMissing.get(i);
-                sb.append(" • [").append(item.getResourceType()).append("] ").append(item.getNormalizedUrl())
-                        .append(" — ").append(item.getError() != null ? item.getError() : item.getStatus());
-                if (item.getReferencedBy() != null && !item.getReferencedBy().isEmpty()) {
-                    sb.append(" (từ: ").append(item.getReferencedBy().get(0)).append(")");
+            if (!retryableOrSkippedAssets.isEmpty()) {
+                sb.append("Có ").append(retryableOrSkippedAssets.size())
+                        .append(" tài nguyên (CSS/JS/ảnh/font) lỗi mạng tạm thời hoặc ngoài phạm vi CDN:\n");
+                for (int i = 0; i < Math.min(5, retryableOrSkippedAssets.size()); i++) {
+                    ManifestEntry item = retryableOrSkippedAssets.get(i);
+                    sb.append(" • [").append(item.getResourceType()).append("] ").append(item.getNormalizedUrl())
+                            .append(" — ").append(item.getError() != null ? item.getError() : item.getStatus());
+                    if (item.getReferencedBy() != null && !item.getReferencedBy().isEmpty()) {
+                        sb.append(" (từ: ").append(item.getReferencedBy().get(0)).append(")");
+                    }
+                    sb.append('\n');
                 }
-                sb.append('\n');
             }
-            missingAssetsArea.setText(sb.toString());
+            if (verifyFailed) {
+                sb.append("Bản sao chưa đạt kiểm chứng offline — bấm 'Thử lại mục lỗi & Viết lại liên kết' (kèm '*' ở ô CDN nếu cần tải mọi CDN) rồi chạy lại 'Kiểm chứng offline'.");
+            }
+            missingAssetsArea.setText(sb.toString().trim());
             if (retryCdnField.getText().isBlank()
                     && manifest != null && manifest.summary != null
                     && manifest.summary.suggestedAllowAssetHosts != null
@@ -606,6 +671,9 @@ public class WebMirrorFrame extends JFrame {
         boolean isStopped = hasJob && "stopped".equals(currentDetail.status);
 
         startBtn.setEnabled(!busyAction);
+        refreshJobsBtn.setEnabled(!busyAction);
+        selectDeleteBtn.setEnabled(!busyAction && !jobListModel.isEmpty());
+        deleteAllBtn.setEnabled(!busyAction && !jobListModel.isEmpty());
         stopBtn.setEnabled(hasJob && isRunning && !busyAction);
         resumeBtn.setEnabled(hasJob && isStopped && !busyAction);
         openMirrorBtn.setEnabled(hasJob && !isRunning && !busyAction);
@@ -687,6 +755,198 @@ public class WebMirrorFrame extends JFrame {
         }, this::onControlError);
     }
 
+    private void handleSelectiveDeleteDialog() {
+        if (jobListModel.isEmpty()) return;
+
+        List<JobRecord> jobs = new ArrayList<>();
+        for (int i = 0; i < jobListModel.size(); i++) {
+            jobs.add(jobListModel.getElementAt(i));
+        }
+
+        JDialog dialog = new JDialog(this, "Chọn tác vụ cần xóa tận gốc", true);
+        dialog.setLayout(new BorderLayout(10, 10));
+        dialog.setSize(660, 440);
+        dialog.setLocationRelativeTo(this);
+
+        JLabel hintLabel = new JLabel(
+                "<html>Tích chọn các tác vụ bạn muốn <b>XÓA VĨNH VIỄN</b> (bỏ tích để giữ lại). "
+                        + "Thao tác xóa sẽ dọn sạch lịch sử SQLite, thư mục bản sao trong <code>var/mirrors</code> và tệp ZIP.</html>"
+        );
+        hintLabel.setBorder(new EmptyBorder(10, 12, 4, 12));
+        dialog.add(hintLabel, BorderLayout.NORTH);
+
+        JPanel checkListPanel = new JPanel();
+        checkListPanel.setLayout(new BoxLayout(checkListPanel, BoxLayout.Y_AXIS));
+        checkListPanel.setBorder(new EmptyBorder(6, 10, 6, 10));
+
+        Map<JCheckBox, JobRecord> checkMap = new LinkedHashMap<>();
+        JLabel countLabel = new JLabel();
+
+        Runnable updateCount = () -> {
+            long sel = checkMap.keySet().stream().filter(JCheckBox::isSelected).count();
+            long keep = jobs.size() - sel;
+            countLabel.setText("Đã chọn xóa: " + sel + " tác vụ  •  Giữ lại: " + keep + " tác vụ");
+        };
+
+        for (JobRecord job : jobs) {
+            boolean running = "running".equals(job.status) || "stopping".equals(job.status);
+            String sizeText = "";
+            if (job.summary != null && job.summary.get("total_bytes") instanceof Number n && n.longValue() > 0) {
+                sizeText = " • " + ManifestWriter.formatBytes(n.longValue());
+            }
+            String label = job.mirrorName + "  [" + job.status + "]" + sizeText + "  —  " + job.startUrl;
+            JCheckBox cb = new JCheckBox(label);
+            cb.setAlignmentX(Component.LEFT_ALIGNMENT);
+            cb.setBorder(new EmptyBorder(4, 2, 4, 2));
+            if (running) {
+                cb.setEnabled(false);
+                cb.setToolTipText("Tác vụ đang chạy — hãy bấm 'Dừng an toàn' trước khi xóa.");
+            } else if (job.jobId.equals(selectedJobId)) {
+                cb.setSelected(true);
+            }
+            cb.addActionListener(e -> updateCount.run());
+            checkMap.put(cb, job);
+            checkListPanel.add(cb);
+        }
+        updateCount.run();
+
+        dialog.add(new JScrollPane(checkListPanel), BorderLayout.CENTER);
+
+        JPanel bottom = new JPanel(new BorderLayout(8, 6));
+        bottom.setBorder(new EmptyBorder(4, 12, 10, 12));
+        bottom.add(countLabel, BorderLayout.NORTH);
+
+        JPanel leftBtns = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
+        JButton selectAllCbBtn = new JButton("Chọn tất cả");
+        JButton clearAllCbBtn = new JButton("Bỏ chọn hết");
+        selectAllCbBtn.addActionListener(e -> {
+            checkMap.keySet().stream().filter(JCheckBox::isEnabled).forEach(cb -> cb.setSelected(true));
+            updateCount.run();
+        });
+        clearAllCbBtn.addActionListener(e -> {
+            checkMap.keySet().forEach(cb -> cb.setSelected(false));
+            updateCount.run();
+        });
+        leftBtns.add(selectAllCbBtn);
+        leftBtns.add(clearAllCbBtn);
+
+        JPanel rightBtns = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
+        JButton cancelBtn = new JButton("Hủy");
+        JButton confirmDeleteBtn = new JButton("Xóa tận gốc mục đã chọn");
+        confirmDeleteBtn.setForeground(new Color(185, 28, 28));
+        confirmDeleteBtn.setFont(confirmDeleteBtn.getFont().deriveFont(Font.BOLD));
+
+        cancelBtn.addActionListener(e -> dialog.dispose());
+        confirmDeleteBtn.addActionListener(e -> {
+            List<String> idsToDelete = new ArrayList<>();
+            for (Map.Entry<JCheckBox, JobRecord> en : checkMap.entrySet()) {
+                if (en.getKey().isSelected()) {
+                    idsToDelete.add(en.getValue().jobId);
+                }
+            }
+            if (idsToDelete.isEmpty()) {
+                JOptionPane.showMessageDialog(dialog, "Bạn chưa chọn tác vụ nào để xóa.",
+                        "Chưa chọn tác vụ", JOptionPane.INFORMATION_MESSAGE);
+                return;
+            }
+            int confirm = JOptionPane.showConfirmDialog(
+                    dialog,
+                    "Xác nhận XÓA TẬN GỐC " + idsToDelete.size() + " tác vụ đã chọn?\n"
+                            + "Toàn bộ dữ liệu HTML/CSS/ảnh/checkpoint của các tác vụ này sẽ bị xóa vĩnh viễn khỏi ổ đĩa.",
+                    "Xác nhận xóa vĩnh viễn",
+                    JOptionPane.YES_NO_OPTION,
+                    JOptionPane.WARNING_MESSAGE
+            );
+            if (confirm != JOptionPane.YES_OPTION) return;
+            dialog.dispose();
+            executeDeleteJobs(idsToDelete, false);
+        });
+
+        rightBtns.add(cancelBtn);
+        rightBtns.add(confirmDeleteBtn);
+        bottom.add(leftBtns, BorderLayout.WEST);
+        bottom.add(rightBtns, BorderLayout.EAST);
+        dialog.add(bottom, BorderLayout.SOUTH);
+
+        dialog.setVisible(true);
+    }
+
+    private void handleDeleteAllJobs() {
+        if (jobListModel.isEmpty()) return;
+        int total = jobListModel.size();
+        int confirm = JOptionPane.showConfirmDialog(
+                this,
+                "Bạn có chắc chắn muốn XÓA SẠCH TẤT CẢ " + total + " tác vụ trong lịch sử?\n"
+                        + "• Xóa toàn bộ bản ghi trong var/data/jobs.sqlite\n"
+                        + "• Xóa tận gốc toàn bộ thư mục bản sao trong var/mirrors\n"
+                        + "• Xóa toàn bộ tệp ZIP trong var/exports\n"
+                        + "(Các tác vụ đang chạy sẽ được bỏ qua.)",
+                "Xác nhận xóa sạch toàn bộ",
+                JOptionPane.YES_NO_OPTION,
+                JOptionPane.WARNING_MESSAGE
+        );
+        if (confirm != JOptionPane.YES_OPTION) return;
+        executeDeleteJobs(List.of(), true);
+    }
+
+    private void executeDeleteJobs(List<String> jobIds, boolean deleteAll) {
+        clearError();
+        if (deleteAll || (selectedJobId != null && jobIds.contains(selectedJobId))) {
+            controller.closeActiveSse();
+            selectedJobId = null;
+            currentDetail = null;
+        }
+        setBusy(true);
+        controller.deleteJobsAsync(jobIds, deleteAll, res -> {
+            setBusy(false);
+            int deletedCount = res.get("deleted_count") instanceof Number n ? n.intValue() : 0;
+            long freedBytes = res.get("freed_bytes") instanceof Number n ? n.longValue() : 0L;
+            int skippedRunning = (res.get("skipped_running_ids") instanceof List<?> l) ? l.size() : 0;
+
+            if (selectedJobId == null) {
+                resetDetailView();
+            }
+            loadJobs(true);
+
+            StringBuilder msg = new StringBuilder();
+            msg.append("Đã xóa tận gốc ").append(deletedCount).append(" tác vụ.\n");
+            msg.append("Dung lượng ổ đĩa đã giải phóng: ").append(ManifestWriter.formatBytes(freedBytes));
+            if (skippedRunning > 0) {
+                msg.append("\n(Đã bỏ qua ").append(skippedRunning).append(" tác vụ đang chạy.)");
+            }
+            JOptionPane.showMessageDialog(this, msg.toString(),
+                    "Dọn dẹp hoàn tất", JOptionPane.INFORMATION_MESSAGE);
+        }, this::onControlError);
+    }
+
+    private void resetDetailView() {
+        controller.closeActiveSse();
+        selectedJobId = null;
+        currentDetail = null;
+        allEntries = List.of();
+        logLines.clear();
+        sseLogArea.setText("");
+        manifestTableModel.setEntries(List.of());
+        manifestCountLabel.setText("0 / 0 URL");
+        bfsTreeArea.setText("Chưa có dữ liệu manifest.");
+        verifyReportArea.setText("Chưa chọn tác vụ nào.");
+        jobTitleLabel.setText("Chưa chọn tác vụ");
+        jobSubtitleLabel.setText("Hãy tạo tác vụ mới hoặc chọn tác vụ ở cột bên trái.");
+        statusBadgeLabel.setText("");
+        phaseLabel.setText("Giai đoạn: -");
+        statDiscovered.setValueText("0");
+        statProcessed.setValueText("0");
+        statPendingInFlight.setValueText("0 / 0");
+        statHtmlAssets.setValueText("0 / 0");
+        statDuplicates.setValueText("0");
+        statFailedSkipped.setValueText("0 / 0");
+        statBytes.setValueText("0 B");
+        statElapsed.setValueText("-");
+        retryPanel.setVisible(false);
+        updateSseBadge("idle");
+        updateControlStates();
+    }
+
     private void applyManifestFilter() {
         String filterSel = (String) statusFilterCombo.getSelectedItem();
         String wantedStatus = null;
@@ -719,22 +979,41 @@ public class WebMirrorFrame extends JFrame {
             return;
         }
         Map<Integer, List<ManifestEntry>> byDepth = new TreeMap<>();
-        byDepth.put(0, new ArrayList<>());
-        byDepth.put(1, new ArrayList<>());
-        byDepth.put(2, new ArrayList<>());
+        Map<Integer, Integer> skippedMaxPagesByDepth = new TreeMap<>();
+        int maxD = Math.max(2, manifest.maxDepth);
+        for (int d = 0; d <= maxD; d++) {
+            byDepth.put(d, new ArrayList<>());
+            skippedMaxPagesByDepth.put(d, 0);
+        }
         for (ManifestEntry e : allEntries) {
-            if ("html".equals(e.getResourceType()) && "downloaded".equals(e.getStatus()) && e.getDepth() != null) {
-                byDepth.computeIfAbsent(e.getDepth(), k -> new ArrayList<>()).add(e);
+            if ("html".equals(e.getResourceType()) && e.getDepth() != null) {
+                if ("downloaded".equals(e.getStatus())) {
+                    byDepth.computeIfAbsent(e.getDepth(), k -> new ArrayList<>()).add(e);
+                } else if ("skipped".equals(e.getStatus())
+                        && e.getError() != null
+                        && e.getError().contains("giới hạn tối đa")) {
+                    skippedMaxPagesByDepth.merge(e.getDepth(), 1, Integer::sum);
+                }
             }
         }
         int edgeCount = manifest.linkGraph != null ? manifest.linkGraph.size() : 0;
         StringBuilder sb = new StringBuilder();
         sb.append("Cây trang HTML theo độ sâu BFS • Tổng số cạnh liên kết: ").append(edgeCount).append("\n\n");
         for (Map.Entry<Integer, List<ManifestEntry>> en : byDepth.entrySet()) {
-            sb.append("=== Độ sâu ").append(en.getKey()).append(" (").append(en.getValue().size()).append(" trang) ===\n");
-            for (ManifestEntry p : en.getValue()) {
+            int depth = en.getKey();
+            List<ManifestEntry> downloadedAtDepth = en.getValue();
+            int skippedBudget = skippedMaxPagesByDepth.getOrDefault(depth, 0);
+            sb.append("=== Độ sâu ").append(depth).append(" (").append(downloadedAtDepth.size()).append(" trang đã tải");
+            if (skippedBudget > 0) {
+                sb.append(" • ").append(skippedBudget).append(" trang đã phát hiện nhưng dừng do chạm Giới hạn trang HTML");
+            }
+            sb.append(") ===\n");
+            for (ManifestEntry p : downloadedAtDepth) {
                 sb.append("  • ").append(p.getNormalizedUrl())
                         .append("  ->  ").append(p.getLocalPath()).append('\n');
+            }
+            if (downloadedAtDepth.isEmpty() && skippedBudget > 0) {
+                sb.append("  (Chưa tải trang nào ở độ sâu này vì ngân sách 'Giới hạn trang HTML' đã dùng hết ở các lớp độ sâu nhỏ hơn theo đúng thứ tự BFS theo chiều rộng. Tăng 'Giới hạn trang HTML' để thu thập tiếp xuống lớp này.)\n");
             }
             sb.append('\n');
         }
@@ -781,6 +1060,29 @@ public class WebMirrorFrame extends JFrame {
                 sb.append("Lỗi HTTP cục bộ (>= 400)     : ").append(br.totalLocalHttpErrors).append('\n');
                 sb.append("Lỗi Console / JavaScript     : ").append(br.totalConsoleErrors).append('\n');
                 sb.append("Lưu ý                        : ").append(br.disclaimer).append('\n');
+                if (br.totalBlockedExternal > 0) {
+                    sb.append("\nMẫu request ngoài mạng bị chặn:\n");
+                    int shown = 0;
+                    for (BrowserPageResult p : br.pages) {
+                        for (String blocked : p.blockedExternalRequests) {
+                            sb.append("  [CHẶN] ").append(p.localPath).append(" -> ").append(blocked).append('\n');
+                            if (++shown >= 15) break;
+                        }
+                        if (shown >= 15) break;
+                    }
+                }
+                if (br.totalLocalHttpErrors > 0) {
+                    sb.append("\nMẫu lỗi HTTP cục bộ:\n");
+                    int shown = 0;
+                    for (BrowserPageResult p : br.pages) {
+                        for (Map<String, Object> err : p.localHttpErrors) {
+                            sb.append("  [HTTP ").append(err.get("status")).append("] ")
+                                    .append(p.localPath).append(" -> ").append(err.get("url")).append('\n');
+                            if (++shown >= 15) break;
+                        }
+                        if (shown >= 15) break;
+                    }
+                }
             }
         }
         verifyReportArea.setText(sb.toString());

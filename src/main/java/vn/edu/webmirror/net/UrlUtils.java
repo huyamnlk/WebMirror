@@ -74,6 +74,7 @@ public final class UrlUtils {
 
     /**
      * Kiểm tra URL có thuộc phạm vi tải tài nguyên (cùng hostname hoặc allowlist CDN).
+     * Hỗ trợ wildcard "*" (cho phép mọi CDN ngoài) và "*.domain.com" (khớp domain và mọi subdomain).
      */
     public static boolean isAllowedAssetHost(
             String url,
@@ -87,7 +88,22 @@ public final class UrlUtils {
         if (primaryHostname != null && host.equals(primaryHostname.toLowerCase(Locale.ROOT))) {
             return true;
         }
-        return allowedAssetHosts != null && allowedAssetHosts.contains(host);
+        if (allowedAssetHosts == null || allowedAssetHosts.isEmpty()) {
+            return false;
+        }
+        if (allowedAssetHosts.contains("*") || allowedAssetHosts.contains("all") || allowedAssetHosts.contains(host)) {
+            return true;
+        }
+        for (String pattern : allowedAssetHosts) {
+            if (pattern != null && pattern.startsWith("*.") && pattern.length() > 2) {
+                String suffix = pattern.substring(1).toLowerCase(Locale.ROOT); // ".domain.com"
+                String rootDomain = suffix.substring(1); // "domain.com"
+                if (host.equals(rootDomain) || host.endsWith(suffix)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /**
@@ -100,11 +116,40 @@ public final class UrlUtils {
      * - Không giải mã percent-encoding bừa bãi (%2F, %3F...).
      * - Tách fragment khỏi khóa tải nhưng trả về để giữ lại khi rewrite.
      */
+    /**
+     * Loại bỏ ký tự TAB, LF, CR trong chuỗi URL thô theo chuẩn WHATWG URL Standard (§4.4),
+     * xử lý trường hợp tác giả HTML xuống dòng ngay giữa thuộc tính href/src (ví dụ "animate.\ncss").
+     */
+    public static String stripAsciiTabAndNewline(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return raw;
+        }
+        boolean hasTabOrNewline = false;
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (c == '\t' || c == '\n' || c == '\r') {
+                hasTabOrNewline = true;
+                break;
+            }
+        }
+        if (!hasTabOrNewline) {
+            return raw;
+        }
+        StringBuilder sb = new StringBuilder(raw.length());
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (c != '\t' && c != '\n' && c != '\r') {
+                sb.append(c);
+            }
+        }
+        return sb.toString();
+    }
+
     public static NormalizedUrl normalizeHttpUrl(String url) {
         if (url == null || url.isBlank()) {
             throw new IllegalArgumentException("URL không được để trống");
         }
-        String trimmed = url.trim();
+        String trimmed = stripAsciiTabAndNewline(url).trim();
         URI uri;
         try {
             uri = parseLenientUri(trimmed);
@@ -165,7 +210,7 @@ public final class UrlUtils {
         if (rawRef == null) {
             return ResolvedUrl.ignored("", "empty_reference");
         }
-        String stripped = rawRef.trim();
+        String stripped = stripAsciiTabAndNewline(rawRef).trim();
         if (stripped.isEmpty()) {
             return ResolvedUrl.ignored(rawRef, "empty_reference");
         }
@@ -262,13 +307,14 @@ public final class UrlUtils {
     }
 
     public static URI parseLenientUri(String raw) throws URISyntaxException {
+        String cleaned = stripAsciiTabAndNewline(raw);
         try {
-            return new URI(raw);
+            return new URI(cleaned);
         } catch (URISyntaxException first) {
             // Mã hóa các ký tự không hợp lệ trong URI như khoảng trắng, |, ^, `, [, ] (ngoài IPv6), {, }
-            StringBuilder sb = new StringBuilder(raw.length() + 16);
-            for (int i = 0; i < raw.length(); i++) {
-                char c = raw.charAt(i);
+            StringBuilder sb = new StringBuilder(cleaned.length() + 16);
+            for (int i = 0; i < cleaned.length(); i++) {
+                char c = cleaned.charAt(i);
                 if (c == ' ') {
                     sb.append("%20");
                 } else if (c == '"' || c == '<' || c == '>' || c == '\\' || c == '^' || c == '`'

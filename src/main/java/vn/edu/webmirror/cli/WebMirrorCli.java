@@ -60,7 +60,7 @@ public final class WebMirrorCli {
         if (args.length == 0 || hasFlag(args, "-h", "--help")) {
             System.out.println("Cú pháp: webmirror crawl <url> [-o|--output DIR] [--max-depth N] [--concurrency N]");
             System.out.println("         [--timeout SEC] [--retries N] [--delay SEC] [--max-pages N] [--max-size BYTES]");
-            System.out.println("         [--allow-asset-host HOST] [--user-agent UA] [--ignore-robots] [--resume] [--retry-failed] [--zip]");
+            System.out.println("         [--allow-asset-host HOST|all] [--allow-all-assets] [--user-agent UA] [--ignore-robots] [--resume] [--retry-failed] [--zip]");
             return 0;
         }
 
@@ -96,9 +96,13 @@ public final class WebMirrorCli {
                     case "--max-size" -> maxSize = Long.parseLong(nextValue(args, ++i, a));
                     case "--allow-asset-host" -> {
                         for (String part : nextValue(args, ++i, a).split(",")) {
-                            if (!part.isBlank()) allowHosts.add(part.trim().toLowerCase(Locale.ROOT));
+                            if (!part.isBlank()) {
+                                String h = part.trim().toLowerCase(Locale.ROOT);
+                                allowHosts.add("all".equals(h) ? "*" : h);
+                            }
                         }
                     }
+                    case "--allow-all-assets" -> allowHosts.add("*");
                     case "--user-agent" -> userAgent = nextValue(args, ++i, a);
                     case "--ignore-robots" -> respectRobots = false;
                     case "--resume" -> resume = true;
@@ -252,6 +256,19 @@ public final class WebMirrorCli {
             try (WebMirrorApiServer api = new WebMirrorApiServer(host, port, dataDir, mirrorsDir, exportsDir)) {
                 api.start();
                 System.out.println("WebMirror API Server đang chạy tại " + api.getBaseUrl());
+                if ("0.0.0.0".equals(host) || "::".equals(host)) {
+                    List<String> lanIps = discoverLanIpv4Addresses();
+                    if (!lanIps.isEmpty()) {
+                        System.out.println("Địa chỉ kết nối từ máy Client khác trong mạng LAN:");
+                        for (String ip : lanIps) {
+                            System.out.println("  -> http://" + ip + ":" + api.getPort());
+                        }
+                        System.out.println("Lệnh mở GUI trên Máy Client (Máy B):");
+                        System.out.println("  .\\scripts\\run-client-lan.ps1 " + lanIps.get(0));
+                        System.out.println("  (hoặc nếu chỉ copy tệp JAR: java -jar webmirror-2.0.0.jar gui --api-url http://"
+                                + lanIps.get(0) + ":" + api.getPort() + ")");
+                    }
+                }
                 System.out.println("Dữ liệu SQLite  : " + dataDir.toAbsolutePath().normalize());
                 System.out.println("Thư mục bản sao : " + mirrorsDir.toAbsolutePath().normalize());
                 System.out.println("Thư mục ZIP     : " + exportsDir.toAbsolutePath().normalize());
@@ -380,6 +397,31 @@ public final class WebMirrorCli {
             System.err.println("[LỖI] " + exc.getMessage());
             return 1;
         }
+    }
+
+    private static List<String> discoverLanIpv4Addresses() {
+        List<String> ips = new ArrayList<>();
+        try {
+            Enumeration<java.net.NetworkInterface> ifaces = java.net.NetworkInterface.getNetworkInterfaces();
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                java.net.NetworkInterface ni = ifaces.nextElement();
+                if (!ni.isUp() || ni.isLoopback() || ni.isVirtual()) continue;
+                String display = ni.getDisplayName() != null ? ni.getDisplayName().toLowerCase(Locale.ROOT) : "";
+                if (display.contains("vethernet") || display.contains("wsl") || display.contains("vmware")
+                        || display.contains("virtualbox") || display.contains("loopback")) {
+                    continue;
+                }
+                Enumeration<java.net.InetAddress> addrs = ni.getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    java.net.InetAddress addr = addrs.nextElement();
+                    if (addr instanceof java.net.Inet4Address && !addr.isLoopbackAddress() && addr.isSiteLocalAddress()) {
+                        ips.add(addr.getHostAddress());
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return ips;
     }
 
     private static void blockUntilShutdown() throws InterruptedException {

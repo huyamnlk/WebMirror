@@ -218,6 +218,29 @@ class WebMirrorAdvancedTest {
     }
 
     @Test
+    void testFixtureSiteWithUpstream404PassesFullTwoLayerOfflineVerification(@TempDir Path tmpDir) throws Exception {
+        Path outDir = tmpDir.resolve("fixture_verified");
+        CrawlConfig cfg = CrawlConfig.builder(fixture.getBaseUrl(), outDir)
+                .maxDepth(2)
+                .concurrency(4)
+                .delaySeconds(0.0)
+                .build();
+        CrawlOutput crawlOut = new WebMirrorCrawler(cfg).run();
+        assertFalse(crawlOut.stopped());
+
+        // Kiểm chứng cả Lớp 1 (Static) và Lớp 2 (Playwright nếu Chromium khả dụng) ngay cả khi nguồn có /assets/missing.png (HTTP 404)
+        OfflineVerifier.VerifyOutput verifyOut = OfflineVerifier.verifyMirrorOffline(outDir, true, 10, 10000);
+        assertEquals(0, verifyOut.report().staticResult.missingLocalAssets.size());
+        assertEquals(0, verifyOut.report().staticResult.externalAssetUrls.size());
+        assertEquals(0, verifyOut.report().staticResult.brokenLocalNavLinks.size());
+        if (verifyOut.report().browser.executed) {
+            assertEquals(0, verifyOut.report().browser.totalBlockedExternal);
+            assertEquals(0, verifyOut.report().browser.totalLocalHttpErrors);
+        }
+        assertTrue(verifyOut.report().passedOfflineAssets, verifyOut.report().summaryMessage);
+    }
+
+    @Test
     void testZipExportExcludesCheckpointAndSensitiveFiles(@TempDir Path tmpDir) throws Exception {
         Path mirrorDir = tmpDir.resolve("mirror");
         Files.createDirectories(mirrorDir);
@@ -366,6 +389,23 @@ class WebMirrorAdvancedTest {
             assertTrue(md.contains("WebMirror"));
             String json = client.downloadReport(created.jobId, "json");
             assertTrue(json.contains(created.jobId));
+
+            // Kiểm tra xóa chọn lọc tận gốc (xóa api_demo, giữ nguyên preexisting_mirror & stuck00001)
+            Path createdDir = Path.of(created.outputDir);
+            assertTrue(Files.isDirectory(createdDir));
+            Map<String, Object> delOne = client.deleteJobsBatch(List.of(created.jobId), false);
+            assertEquals(1, ((Number) delOne.get("deleted_count")).intValue());
+            assertTrue(((Number) delOne.get("freed_bytes")).longValue() > 0);
+            assertFalse(Files.exists(createdDir));
+            List<JobModels.JobRecord> afterDelOne = client.listJobs();
+            assertFalse(afterDelOne.stream().anyMatch(j -> created.jobId.equals(j.jobId)));
+            assertTrue(afterDelOne.stream().anyMatch(j -> "preexisting_mirror".equals(j.mirrorName)));
+
+            // Kiểm tra xóa sạch tất cả (delete_all=true)
+            Map<String, Object> delAll = client.deleteJobsBatch(List.of(), true);
+            assertTrue(((Number) delAll.get("deleted_count")).intValue() >= 2);
+            assertTrue(client.listJobs().isEmpty());
+            assertFalse(Files.exists(preMirror));
         }
     }
 }

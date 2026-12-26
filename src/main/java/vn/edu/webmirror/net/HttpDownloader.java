@@ -94,21 +94,50 @@ public class HttpDownloader implements AutoCloseable {
     }
 
     public static String classifyResourceType(String contentType, String fallbackHint) {
-        if (contentType == null || contentType.isBlank()) {
+        return classifyResourceType(contentType, null, fallbackHint);
+    }
+
+    public static String classifyResourceType(String contentType, String url, String fallbackHint) {
+        if (contentType != null && !contentType.isBlank()) {
+            String mime = contentType.split(";", 2)[0].trim().toLowerCase(Locale.ROOT);
+            if (HTML_MIME_TYPES.contains(mime)) return "html";
+            if ("text/css".equals(mime)) return "css";
+            if (mime.contains("javascript") || "application/ecmascript".equals(mime)) return "js";
+            if (mime.startsWith("image/")) return "image";
+            if (mime.startsWith("font/") || mime.contains("font-woff")
+                    || "application/vnd.ms-fontobject".equals(mime)
+                    || "application/x-font-ttf".equals(mime)
+                    || "application/x-font-otf".equals(mime)) {
+                return "font";
+            }
+        }
+        return inferAssetTypeFromUrl(url, fallbackHint);
+    }
+
+    public static String inferAssetTypeFromUrl(String url, String fallbackHint) {
+        if (fallbackHint != null && !fallbackHint.isBlank() && !"other".equals(fallbackHint)) {
             return fallbackHint;
         }
-        String mime = contentType.split(";", 2)[0].trim().toLowerCase(Locale.ROOT);
-        if (HTML_MIME_TYPES.contains(mime)) return "html";
-        if ("text/css".equals(mime)) return "css";
-        if (mime.contains("javascript") || "application/ecmascript".equals(mime)) return "js";
-        if (mime.startsWith("image/")) return "image";
-        if (mime.startsWith("font/") || mime.contains("font-woff")
-                || "application/vnd.ms-fontobject".equals(mime)
-                || "application/x-font-ttf".equals(mime)
-                || "application/x-font-otf".equals(mime)) {
-            return "font";
+        if (url != null && !url.isBlank()) {
+            String p = url;
+            int hIdx = p.indexOf('#');
+            if (hIdx >= 0) p = p.substring(0, hIdx);
+            int qIdx = p.indexOf('?');
+            if (qIdx >= 0) p = p.substring(0, qIdx);
+            String low = p.toLowerCase(Locale.ROOT);
+            if (low.endsWith(".css")) return "css";
+            if (low.endsWith(".js") || low.endsWith(".mjs")) return "js";
+            if (low.endsWith(".png") || low.endsWith(".jpg") || low.endsWith(".jpeg")
+                    || low.endsWith(".gif") || low.endsWith(".webp") || low.endsWith(".avif")
+                    || low.endsWith(".svg") || low.endsWith(".ico")) {
+                return "image";
+            }
+            if (low.endsWith(".woff2") || low.endsWith(".woff") || low.endsWith(".ttf")
+                    || low.endsWith(".otf") || low.endsWith(".eot")) {
+                return "font";
+            }
         }
-        return fallbackHint;
+        return fallbackHint != null ? fallbackHint : "other";
     }
 
     public static String extractCharset(String contentType) {
@@ -198,7 +227,7 @@ public class HttpDownloader implements AutoCloseable {
             boolean stopped
     ) {}
 
-    private AttemptOutcome requestOnceWithRetries(String url, AtomicBoolean stopFlag) {
+    private AttemptOutcome requestOnceWithRetries(String url, String referer, AtomicBoolean stopFlag) {
         int maxAttempts = config.getRetries() + 1;
         String lastError = null;
         int attempts = 0;
@@ -212,13 +241,16 @@ public class HttpDownloader implements AutoCloseable {
 
             HttpResponse<InputStream> resp;
             try {
-                HttpRequest req = HttpRequest.newBuilder(UrlUtils.parseLenientUri(url))
+                HttpRequest.Builder reqBuilder = HttpRequest.newBuilder(UrlUtils.parseLenientUri(url))
                         .GET()
                         .timeout(reqTimeout)
                         .header("User-Agent", config.getUserAgent())
                         .header("Accept", "*/*")
-                        .header("Accept-Encoding", "gzip, deflate")
-                        .build();
+                        .header("Accept-Encoding", "gzip, deflate");
+                if (referer != null && !referer.isBlank()) {
+                    reqBuilder.header("Referer", referer);
+                }
+                HttpRequest req = reqBuilder.build();
                 resp = httpClient.send(req, HttpResponse.BodyHandlers.ofInputStream());
             } catch (javax.net.ssl.SSLException sslEx) {
                 // Không retry lỗi chứng chỉ TLS
@@ -299,7 +331,14 @@ public class HttpDownloader implements AutoCloseable {
                 return r;
             }
 
-            AttemptOutcome outcome = requestOnceWithRetries(currentUrl, stopFlag);
+            String assetReferer = null;
+            if (!expectHtmlOnly) {
+                try {
+                    assetReferer = UrlUtils.extractOrigin(config.getStartUrl()) + "/";
+                } catch (Exception ignored) {
+                }
+            }
+            AttemptOutcome outcome = requestOnceWithRetries(currentUrl, assetReferer, stopFlag);
             totalAttempts += outcome.attempts();
 
             if (outcome.stopped()) {

@@ -116,6 +116,22 @@ public class MirrorUiController implements AutoCloseable {
         }, onSuccess, onError);
     }
 
+    public void deleteJobsAsync(
+            List<String> jobIds,
+            boolean deleteAll,
+            Consumer<java.util.Map<String, Object>> onSuccess,
+            Consumer<String> onError
+    ) {
+        bgExecutor.submit(() -> {
+            try {
+                java.util.Map<String, Object> res = apiClient.deleteJobsBatch(jobIds, deleteAll);
+                SwingUtilities.invokeLater(() -> onSuccess.accept(res));
+            } catch (Exception ex) {
+                SwingUtilities.invokeLater(() -> onError.accept("Không thể xóa tác vụ: " + ex.getMessage()));
+            }
+        });
+    }
+
     public void subscribeJobEvents(
             String jobId,
             Consumer<ProgressEvent> onEventEdt,

@@ -20,6 +20,9 @@ Server mặc định lắng nghe tại `http://127.0.0.1:8000`. Mọi lỗi tr�
 | `GET` | `/api/jobs/{job_id}/export-zip` | Đóng gói và tải về tệp `.zip` sạch của bản sao | `200`, `404` |
 | `GET` | `/api/jobs/{job_id}/report?format=json\|md` | Tải báo cáo kiểm chứng/thu thập dạng JSON hoặc Markdown | `200`, `400`, `404` |
 | `GET` | `/api/jobs/{job_id}/events` | Luồng Server-Sent Events (`text/event-stream`) cập nhật tiến độ thời gian thực | `200`, `404` |
+| `DELETE` | `/api/jobs/{job_id}` | Xóa tận gốc 1 tác vụ (dừng mirror server, xóa SQLite, `var/mirrors/<name>` và `.zip`) | `200`, `404`, `409` |
+| `DELETE` | `/api/jobs` | Xóa sạch toàn bộ các tác vụ không đang chạy và dọn thư mục `var/mirrors`, `var/exports` | `200` |
+| `POST` | `/api/jobs/delete-batch` | Xóa tận gốc chọn lọc theo `{"job_ids":[...],"delete_all":false}` hoặc xóa sạch khi `delete_all=true` | `200` |
 
 ---
 

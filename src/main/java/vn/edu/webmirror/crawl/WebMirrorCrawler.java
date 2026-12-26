@@ -355,6 +355,38 @@ public class WebMirrorCrawler {
             }
         }
 
+        // Nếu retryFailed: quét lại nguồn HTML & CSS gốc để bắt thêm các tài nguyên mới (ví dụ ảnh SSR trong __NEXT_DATA__ hoặc CSS fallback)
+        if (retryFailed) {
+            for (DownloadedFile htmlItem : new ArrayList<>(downloadedHtml.values())) {
+                try {
+                    String htmlText = readOriginalSourceText(htmlItem);
+                    HtmlParserUtil.HtmlParseResult parsed = HtmlParserUtil.parseHtml(htmlText, htmlItem.finalUrl());
+                    for (HtmlParserUtil.ExtractedAsset asset : parsed.assets) {
+                        if (!scheduledAssets.contains(asset.normalizedUrl())
+                                && UrlUtils.isAllowedAssetHost(asset.normalizedUrl(), primaryHostname, config.getAllowedAssetHosts())) {
+                            enqueueAsset(asset.normalizedUrl(), asset.resourceHint(), asset.rawUrl(), htmlItem.finalUrl());
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+            for (DownloadedFile cssItem : new ArrayList<>(downloadedCss.values())) {
+                try {
+                    String cssText = readOriginalSourceText(cssItem);
+                    for (CssParserUtil.CssReference ref : CssParserUtil.extractCssReferences(cssText, false)) {
+                        UrlUtils.ResolvedUrl resolved = UrlUtils.resolveReference(ref.url(), cssItem.finalUrl());
+                        if ("http".equals(resolved.kind()) && resolved.normalizedUrl() != null
+                                && !scheduledAssets.contains(resolved.normalizedUrl())
+                                && UrlUtils.isAllowedAssetHost(resolved.normalizedUrl(), primaryHostname, config.getAllowedAssetHosts())) {
+                            String subHint = "import".equals(ref.kind()) ? "css" : "other";
+                            enqueueAsset(resolved.normalizedUrl(), subHint, ref.url(), cssItem.finalUrl());
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        }
+
         if (scheduledHtml.isEmpty()) {
             enqueueHtml(startNormalized, 0, config.getStartUrl(), null);
         }
@@ -781,7 +813,9 @@ public class WebMirrorCrawler {
             return;
         }
 
-        String rtype = HttpDownloader.classifyResourceType(result.contentType, hint);
+        String rtype = "ok".equals(result.status)
+                ? HttpDownloader.classifyResourceType(result.contentType, result.finalUrl, hint)
+                : HttpDownloader.inferAssetTypeFromUrl(normalizedUrl, hint);
         String encoding;
         boolean isCssAsset = false;
 
@@ -880,6 +914,7 @@ public class WebMirrorCrawler {
      */
     private void rewriteAllFiles() throws IOException {
         Set<String> modifiedCssRelPaths = new HashSet<>();
+        Set<String> failedAssetUrls = collectFailedAssetUrls();
 
         for (DownloadedFile cssItem : downloadedCss.values()) {
             if (!Files.isRegularFile(cssItem.localAbsPath())) continue;
@@ -889,12 +924,13 @@ public class WebMirrorCrawler {
                     cssItem.finalUrl(),
                     cssItem.localRelPath(),
                     urlToLocal,
+                    failedAssetUrls,
                     false
             );
             if (!rewrittenText.equals(originalText)) {
                 modifiedCssRelPaths.add(cssItem.localRelPath());
-                FileStorage.writeTextAtomic(cssItem.localAbsPath(), rewrittenText, StandardCharsets.UTF_8);
             }
+            FileStorage.writeTextAtomic(cssItem.localAbsPath(), rewrittenText, StandardCharsets.UTF_8);
         }
 
         for (DownloadedFile htmlItem : downloadedHtml.values()) {
@@ -905,13 +941,38 @@ public class WebMirrorCrawler {
                     htmlItem.finalUrl(),
                     htmlItem.localRelPath(),
                     urlToLocal,
-                    modifiedCssRelPaths
+                    modifiedCssRelPaths,
+                    failedAssetUrls
             );
             for (String note : rewritten.notes()) {
                 logger.info("[{}] {}", htmlItem.localRelPath(), note);
             }
             FileStorage.writeTextAtomic(htmlItem.localAbsPath(), rewritten.html(), StandardCharsets.UTF_8);
         }
+    }
+
+    private Set<String> collectFailedAssetUrls() {
+        Set<String> failed = new HashSet<>();
+        synchronized (lock) {
+            for (ManifestEntry entry : entriesByUrl.values()) {
+                boolean isAssetEntry = entry.getDepth() == null || scheduledAssets.contains(entry.getNormalizedUrl());
+                if ("failed".equals(entry.getStatus()) && isAssetEntry) {
+                    if (entry.getNormalizedUrl() != null && !entry.getNormalizedUrl().isBlank()) {
+                        failed.add(entry.getNormalizedUrl());
+                    }
+                    if (entry.getFinalUrl() != null && !entry.getFinalUrl().isBlank()) {
+                        failed.add(entry.getFinalUrl());
+                    }
+                    if (entry.getOriginalUrl() != null && !entry.getOriginalUrl().isBlank()) {
+                        try {
+                            failed.add(UrlUtils.normalizeHttpUrl(entry.getOriginalUrl()).normalizedUrl());
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
+            }
+        }
+        return failed;
     }
 
     private String readOriginalSourceText(DownloadedFile item) throws IOException {

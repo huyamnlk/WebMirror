@@ -124,7 +124,7 @@ public final class ManifestWriter {
             sb.append("TRẠNG THÁI: Đã tải xong nhưng CÒN TÀI NGUYÊN LỖI/BỎ QUA (chưa kiểm chứng offline hoàn chỉnh):\n");
             if (!essentialMissing.isEmpty()) {
                 sb.append("  - Có ").append(essentialMissing.size())
-                        .append(" tài nguyên (CSS/JS/ảnh/font) chưa tải cục bộ (đã giữ dưới dạng URL trực tuyến tuyệt đối):\n");
+                        .append(" tài nguyên (CSS/JS/ảnh/font) chưa tải cục bộ (mục lỗi từ máy chủ nguồn đã trung hòa an toàn; mục ngoài phạm vi giữ URL trực tuyến):\n");
                 int show = Math.min(5, essentialMissing.size());
                 for (int i = 0; i < show; i++) {
                     ManifestEntry item = essentialMissing.get(i);

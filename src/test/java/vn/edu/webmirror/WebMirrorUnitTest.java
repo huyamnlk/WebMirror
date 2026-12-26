@@ -44,6 +44,14 @@ class WebMirrorUnitTest {
         var n1 = UrlUtils.normalizeHttpUrl("https://example.com/about");
         var n2 = UrlUtils.normalizeHttpUrl("https://example.com/about/");
         assertNotEquals(n1.normalizedUrl(), n2.normalizedUrl());
+
+        // WHATWG URL Standard: tự loại bỏ ký tự xuống dòng/tab vô tình nằm giữa thuộc tính href/src
+        var nl = UrlUtils.resolveReference(
+                "https://cdnjs.cloudflare.com/ajax/libs/animate.\r\ncss/4.1.1/animate.min.css",
+                "https://nhandan.vn/special/post/index.html"
+        );
+        assertEquals("http", nl.kind());
+        assertEquals("https://cdnjs.cloudflare.com/ajax/libs/animate.css/4.1.1/animate.min.css", nl.normalizedUrl());
     }
 
     @Test
@@ -73,6 +81,43 @@ class WebMirrorUnitTest {
         assertFalse(UrlUtils.isSameHostname("https://sub.example.com/a", "example.com"));
         assertTrue(UrlUtils.isAllowedAssetHost("https://cdn.example.net/app.css", "example.com", Set.of("cdn.example.net")));
         assertFalse(UrlUtils.isAllowedAssetHost("https://other.net/app.css", "example.com", Set.of("cdn.example.net")));
+
+        // Wildcard CDN allowlist
+        assertTrue(UrlUtils.isAllowedAssetHost("https://photo-baomoi.bmcdn.me/a.jpg", "baomoi.com", Set.of("*")));
+        assertTrue(UrlUtils.isAllowedAssetHost("https://photo-baomoi.bmcdn.me/a.jpg", "baomoi.com", Set.of("*.bmcdn.me")));
+        assertTrue(UrlUtils.isAllowedAssetHost("https://bmcdn.me/a.jpg", "baomoi.com", Set.of("*.bmcdn.me")));
+        assertFalse(UrlUtils.isAllowedAssetHost("https://evilbmcdn.me/a.jpg", "baomoi.com", Set.of("*.bmcdn.me")));
+    }
+
+    @Test
+    void testLazyLoadedImagesParseAndRewrite() {
+        String html = """
+                <!DOCTYPE html>
+                <html><body>
+                  <img src="data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw=="
+                       data-src="https://cdn.example.net/img/photo1.jpg"
+                       data-srcset="https://cdn.example.net/img/photo1.jpg 1x, https://cdn.example.net/img/photo2.jpg 2x">
+                  <img data-original="/images/lazy.png">
+                </body></html>
+                """;
+        var parsed = HtmlParserUtil.parseHtml(html, "https://example.com/index.html");
+        List<String> assetUrls = parsed.assets.stream().map(HtmlParserUtil.ExtractedAsset::normalizedUrl).toList();
+        assertTrue(assetUrls.contains("https://cdn.example.net/img/photo1.jpg"));
+        assertTrue(assetUrls.contains("https://cdn.example.net/img/photo2.jpg"));
+        assertTrue(assetUrls.contains("https://example.com/images/lazy.png"));
+
+        Map<String, String> urlToLocal = Map.of(
+                "https://cdn.example.net/img/photo1.jpg", "_external/cdn.example.net/img/photo1.jpg",
+                "https://cdn.example.net/img/photo2.jpg", "_external/cdn.example.net/img/photo2.jpg",
+                "https://example.com/images/lazy.png", "images/lazy.png"
+        );
+        var rewritten = LinkRewriter.rewriteHtmlContent(
+                html, "https://example.com/index.html", "index.html", urlToLocal, Set.of()
+        );
+        assertTrue(rewritten.html().contains("src=\"_external/cdn.example.net/img/photo1.jpg\""));
+        assertTrue(rewritten.html().contains("data-src=\"_external/cdn.example.net/img/photo1.jpg\""));
+        assertTrue(rewritten.html().contains("srcset=\"_external/cdn.example.net/img/photo1.jpg 1x, _external/cdn.example.net/img/photo2.jpg 2x\""));
+        assertTrue(rewritten.html().contains("src=\"images/lazy.png\""));
     }
 
     @Test
@@ -183,5 +228,155 @@ class WebMirrorUnitTest {
         apiReq.url = "http://127.0.0.1/";
         apiReq.concurrency = 20;
         assertThrows(IllegalArgumentException.class, apiReq::validateForApi);
+    }
+
+    @Test
+    void testMirrorHttpServerManifestRouteFallback(@TempDir Path tmpDir) throws Exception {
+        java.nio.file.Files.writeString(tmpDir.resolve("index.html"), "<html><body>Home</body></html>");
+        java.nio.file.Files.writeString(tmpDir.resolve("tin-moi.epi.html"), "<html><body>Tin moi</body></html>");
+        java.nio.file.Files.writeString(tmpDir.resolve("bai-viet-dai_abc123.epi.html"), "<html><body>Bai viet</body></html>");
+        java.nio.file.Files.writeString(tmpDir.resolve("manifest.json"), """
+                {
+                  "start_url": "https://baomoi.com/",
+                  "entries": [
+                    {
+                      "original_url": "https://baomoi.com/bai-viet-rat-dai-c56826272.epi",
+                      "normalized_url": "https://baomoi.com/bai-viet-rat-dai-c56826272.epi",
+                      "final_url": "https://baomoi.com/bai-viet-rat-dai-c56826272.epi",
+                      "resource_type": "html",
+                      "local_path": "bai-viet-dai_abc123.epi.html",
+                      "status": "downloaded"
+                    }
+                  ]
+                }
+                """);
+
+        try (var srv = new vn.edu.webmirror.server.MirrorHttpServer(new vn.edu.webmirror.config.ServeConfig(tmpDir, "127.0.0.1", 0));
+             var client = java.net.http.HttpClient.newBuilder()
+                     .followRedirects(java.net.http.HttpClient.Redirect.NEVER)
+                     .build()) {
+            srv.start();
+
+            var r1 = client.send(
+                    java.net.http.HttpRequest.newBuilder(java.net.URI.create(srv.getOrigin() + "/bai-viet-rat-dai-r56826272.epi")).GET().build(),
+                    java.net.http.HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(302, r1.statusCode());
+            assertEquals("/bai-viet-dai_abc123.epi.html", r1.headers().firstValue("Location").orElse(""));
+
+            var r2 = client.send(
+                    java.net.http.HttpRequest.newBuilder(java.net.URI.create(srv.getOrigin() + "/tin-moi.epi")).GET().build(),
+                    java.net.http.HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(302, r2.statusCode());
+            assertEquals("/tin-moi.epi.html", r2.headers().firstValue("Location").orElse(""));
+
+            var r404 = client.send(
+                    java.net.http.HttpRequest.newBuilder(java.net.URI.create(srv.getOrigin() + "/khong-ton-tai.epi"))
+                            .header("Accept", "text/html")
+                            .GET().build(),
+                    java.net.http.HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(404, r404.statusCode());
+            assertTrue(r404.body().contains("Quay lại trang chủ"));
+        }
+    }
+
+    @Test
+    void testNextJsSsrJsonAssetExtractionHydrationAndFailedAssetNeutralization() {
+        String ssrHtml = """
+                <!DOCTYPE html>
+                <html>
+                <head>
+                  <link rel="dns-prefetch" href="https://log.example.net/">
+                  <link rel="stylesheet" href="https://cdn.example.net/_next/static/css/app.css">
+                </head>
+                <body>
+                  <div id="__next">
+                    <a href="/bai-viet.epi" class="bm-card-source" title="Báo Demo">
+                      <figure class="image lazy-image opacity-0">
+                        <picture>
+                          <source srcset="data:image/gif;base64,R0lGODlhAQABAAAAACw=" type="image/webp">
+                          <img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" alt="Báo Demo">
+                        </picture>
+                      </figure>
+                    </a>
+                    <div class="image lazy-image opacity-0">
+                      <picture>
+                        <source srcset="data:image/gif;base64,R0lGODlhAQABAAAAACw=" type="image/webp">
+                        <img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" alt="Ảnh bài viết">
+                      </picture>
+                    </div>
+                    <img src="https://cdn.example.net/img/dead-404.png" alt="404">
+                  </div>
+                  <iframe src="https://www.googletagmanager.com/ns.html?id=GTM-123"></iframe>
+                  <script src="https://sp.zalo.me/plugins/sdk.js" defer></script>
+                  <script src="https://cdn.example.net/_next/static/chunks/main-123.js" defer></script>
+                  <script id="__NEXT_DATA__" type="application/json">
+                    {
+                      "props": {
+                        "pageProps": {
+                          "publisher": { "name": "Báo Demo", "logo": "https://photo.example.net/pub-logo.png" },
+                          "content": {
+                            "bodys": [
+                              { "type": "image", "content": "https://photo.example.net/article-photo.jpg", "originUrl": "https://raw-press.invalid/raw.jpg" }
+                            ]
+                          }
+                        }
+                      },
+                      "assetPrefix": "https://cdn.example.net"
+                    }
+                  </script>
+                </body>
+                </html>
+                """;
+
+        var parsed = HtmlParserUtil.parseHtml(ssrHtml, "https://example.com/bai-viet.epi");
+        List<String> extracted = parsed.assets.stream().map(HtmlParserUtil.ExtractedAsset::normalizedUrl).toList();
+        assertTrue(extracted.contains("https://photo.example.net/pub-logo.png"));
+        assertTrue(extracted.contains("https://photo.example.net/article-photo.jpg"));
+        assertFalse(extracted.contains("https://raw-press.invalid/raw.jpg"));
+
+        Map<String, String> urlToLocal = Map.of(
+                "https://cdn.example.net/_next/static/css/app.css", "_external/cdn.example.net/_next/static/css/app.css",
+                "https://cdn.example.net/_next/static/chunks/main-123.js", "_external/cdn.example.net/_next/static/chunks/main-123.js",
+                "https://sp.zalo.me/plugins/sdk.js", "_external/sp.zalo.me/plugins/sdk.js",
+                "https://photo.example.net/pub-logo.png", "_external/photo.example.net/pub-logo.png",
+                "https://photo.example.net/article-photo.jpg", "_external/photo.example.net/article-photo.jpg"
+        );
+        Set<String> failedAssets = Set.of("https://cdn.example.net/img/dead-404.png");
+
+        var rewritten = LinkRewriter.rewriteHtmlContent(
+                ssrHtml, "https://example.com/bai-viet.epi", "bai-viet.epi.html", urlToLocal, Set.of(), failedAssets
+        );
+        String outHtml = rewritten.html();
+        assertTrue(outHtml.contains("src=\"_external/photo.example.net/pub-logo.png\""));
+        assertTrue(outHtml.contains("src=\"_external/photo.example.net/article-photo.jpg\""));
+        assertFalse(outHtml.contains("opacity-0"));
+        assertFalse(outHtml.contains(" src=\"https://cdn.example.net/img/dead-404.png\""));
+        assertTrue(outHtml.contains("data-webmirror-failed-src=\"https://cdn.example.net/img/dead-404.png\""));
+        assertTrue(outHtml.contains("type=\"application/x-webmirror-inactive\""));
+        assertTrue(outHtml.contains("data-webmirror-offline-guard=\"true\""));
+        assertTrue(outHtml.contains("src=\"about:blank\""));
+
+        // CSS @font-face 404 và background url() 404 được trung hòa không còn trỏ ra Internet
+        String cssWith404 = """
+                @font-face {
+                  font-family: 'BrokenFont';
+                  src: url('https://cdn.example.net/fonts/missing.ttf') format('truetype');
+                }
+                .loader { background: url('https://cdn.example.net/img/dead-404.png') no-repeat; }
+                """;
+        String rewrittenCss = LinkRewriter.rewriteCssContent(
+                cssWith404,
+                "https://cdn.example.net/_next/static/css/app.css",
+                "_external/cdn.example.net/_next/static/css/app.css",
+                urlToLocal,
+                Set.of("https://cdn.example.net/fonts/missing.ttf", "https://cdn.example.net/img/dead-404.png"),
+                false
+        );
+        assertFalse(rewrittenCss.contains("https://cdn.example.net/fonts/missing.ttf"));
+        assertFalse(rewrittenCss.contains("https://cdn.example.net/img/dead-404.png"));
+        assertTrue(rewrittenCss.contains("data:image/gif;base64,"));
     }
 }

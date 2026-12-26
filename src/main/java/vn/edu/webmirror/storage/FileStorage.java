@@ -136,4 +136,36 @@ public final class FileStorage {
             throw e;
         }
     }
+
+    /**
+     * Xóa tận gốc thư mục (toàn bộ tệp con, checkpoint SQLite và thư mục rỗng) và trả về tổng dung lượng giải phóng (bytes).
+     */
+    public static long deleteDirectoryRecursively(Path dir) throws IOException {
+        Path root = dir.toAbsolutePath().normalize();
+        if (!Files.exists(root)) {
+            return 0L;
+        }
+        long freedBytes = 0L;
+        List<Path> paths;
+        try (Stream<Path> walk = Files.walk(root)) {
+            paths = walk.sorted(Comparator.reverseOrder()).toList();
+        }
+        for (Path p : paths) {
+            try {
+                if (Files.isRegularFile(p)) {
+                    freedBytes += Files.size(p);
+                }
+                Files.deleteIfExists(p);
+            } catch (IOException firstEx) {
+                // Thử lại ngắn trên Windows nếu file vừa mới đóng handle
+                try {
+                    Thread.sleep(60);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+                Files.deleteIfExists(p);
+            }
+        }
+        return freedBytes;
+    }
 }

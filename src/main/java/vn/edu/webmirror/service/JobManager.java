@@ -121,10 +121,14 @@ public class JobManager implements AutoCloseable {
     private final Map<String, RuntimeJob> runtimes = new HashMap<>();
 
     public JobManager(Path dataDir, Path mirrorsDir) {
-        this(dataDir, mirrorsDir, dataDir.resolve("exports"));
+        this(dataDir, mirrorsDir, dataDir.resolve("exports"), "127.0.0.1");
     }
 
     public JobManager(Path dataDir, Path mirrorsDir, Path exportsDir) {
+        this(dataDir, mirrorsDir, exportsDir, "127.0.0.1");
+    }
+
+    public JobManager(Path dataDir, Path mirrorsDir, Path exportsDir, String mirrorBindHost) {
         this.dataDir = dataDir.toAbsolutePath().normalize();
         this.mirrorsDir = mirrorsDir.toAbsolutePath().normalize();
         this.exportsDir = exportsDir.toAbsolutePath().normalize();
@@ -148,7 +152,7 @@ public class JobManager implements AutoCloseable {
         if (imported > 0) {
             logger.info("Đã tự động nhập {} bản sao sẵn có trong var/mirrors vào JobRegistry.", imported);
         }
-        this.mirrorPool = new MirrorServerPool();
+        this.mirrorPool = new MirrorServerPool(mirrorBindHost);
     }
 
     /**
@@ -364,11 +368,17 @@ public class JobManager implements AutoCloseable {
                     .respectRobots(cfg.respectRobots)
                     .build();
 
+            final ProgressEvent[] deferredTerminalEvent = new ProgressEvent[1];
             WebMirrorCrawler crawler = new WebMirrorCrawler(crawlCfg, rt.stopFlag, ev -> {
-                rt.publish(ev);
+                if ("completed".equals(ev.type) || "stopped".equals(ev.type)) {
+                    // Hoãn phát sự kiện kết thúc cho tới khi SQLite đã cập nhật trạng thái/summary xong
+                    deferredTerminalEvent[0] = ev;
+                    return;
+                }
                 if ("phase".equals(ev.type)) {
                     registry.updateFields(jobId, Map.of("phase", ev.phase != null ? ev.phase : "running"));
                 }
+                rt.publish(ev);
             });
 
             CrawlOutput out = crawler.run(resume, retryFailed);
@@ -387,6 +397,22 @@ public class JobManager implements AutoCloseable {
             doneFields.put("phase", finalStatus);
             doneFields.put("summary", summary);
             registry.updateFields(jobId, doneFields);
+
+            ProgressEvent finalEv = deferredTerminalEvent[0];
+            if (finalEv == null) {
+                finalEv = new ProgressEvent();
+                finalEv.type = finalStatus;
+                finalEv.phase = finalStatus;
+                finalEv.htmlDownloaded = out.stats().htmlDownloaded;
+                finalEv.assetsDownloaded = out.stats().assetsDownloaded;
+                finalEv.duplicatesSkipped = out.stats().duplicatesSkipped;
+                finalEv.failedCount = out.stats().failedCount;
+                finalEv.skippedCount = out.stats().skippedCount;
+                finalEv.totalBytes = out.stats().totalBytes;
+                finalEv.message = out.stopped() ? "Đã tạm dừng và lưu trạng thái." : "Hoàn tất thu thập.";
+                finalEv.timestamp = System.currentTimeMillis() / 1000.0;
+            }
+            rt.publish(finalEv);
         } catch (StartUrlRedirectError exc) {
             markFailed(jobId, rt, exc.getMessage());
         } catch (Exception exc) {
@@ -558,6 +584,141 @@ public class JobManager implements AutoCloseable {
         } catch (IOException e) {
             throw new ApiException(500, "Không thể đóng gói ZIP: " + e.getMessage());
         }
+    }
+
+    /**
+     * Xóa tận gốc một tác vụ: dừng mirror preview server (nếu có), xóa bản ghi trong jobs.sqlite,
+     * xóa toàn bộ thư mục bản sao trong var/mirrors và tệp ZIP xuất ra trong var/exports.
+     */
+    public Map<String, Object> deleteJob(String jobId) {
+        JobRecord job = registry.get(jobId);
+        if (job == null) {
+            throw new ApiException(404, "Không tìm thấy tác vụ");
+        }
+        RuntimeJob rt = getRuntime(jobId);
+        synchronized (rt.lock) {
+            if (rt.isBusyLocked()) {
+                throw new ApiException(409, "Không thể xóa tác vụ đang chạy (" + job.mirrorName + "). Hãy bấm Dừng an toàn trước.");
+            }
+        }
+
+        mirrorPool.stop(jobId);
+        synchronized (runtimeMapLock) {
+            runtimes.remove(jobId);
+        }
+
+        long freedBytes = 0L;
+        if (job.outputDir != null && !job.outputDir.isBlank()) {
+            Path outDir = Path.of(job.outputDir).toAbsolutePath().normalize();
+            if (outDir.startsWith(mirrorsDir) && !outDir.equals(mirrorsDir) && Files.exists(outDir)) {
+                try {
+                    freedBytes += FileStorage.deleteDirectoryRecursively(outDir);
+                } catch (IOException e) {
+                    throw new ApiException(500, "Không thể xóa thư mục bản sao " + job.mirrorName + ": " + e.getMessage());
+                }
+            }
+        }
+
+        if (job.mirrorName != null && !job.mirrorName.isBlank()) {
+            Path zipPath = exportsDir.resolve(job.mirrorName + ".zip").toAbsolutePath().normalize();
+            if (zipPath.startsWith(exportsDir) && Files.isRegularFile(zipPath)) {
+                try {
+                    freedBytes += Files.size(zipPath);
+                    Files.deleteIfExists(zipPath);
+                } catch (IOException ignored) {
+                }
+            }
+        }
+
+        registry.delete(jobId);
+
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("deleted", true);
+        res.put("job_id", jobId);
+        res.put("mirror_name", job.mirrorName);
+        res.put("freed_bytes", freedBytes);
+        return res;
+    }
+
+    /**
+     * Xóa tận gốc hàng loạt tác vụ (chọn lọc theo danh sách jobIds hoặc xóa sạch toàn bộ khi deleteAll=true).
+     */
+    public Map<String, Object> deleteJobsBatch(List<String> jobIds, boolean deleteAll) {
+        List<String> targetIds = new ArrayList<>();
+        if (deleteAll) {
+            for (JobRecord r : registry.listAll()) {
+                targetIds.add(r.jobId);
+            }
+        } else if (jobIds != null) {
+            Set<String> seen = new LinkedHashSet<>();
+            for (String id : jobIds) {
+                if (id != null && !id.isBlank() && seen.add(id.trim())) {
+                    targetIds.add(id.trim());
+                }
+            }
+        }
+
+        List<String> deletedIds = new ArrayList<>();
+        List<String> skippedRunningIds = new ArrayList<>();
+        List<String> errors = new ArrayList<>();
+        long totalFreedBytes = 0L;
+
+        for (String id : targetIds) {
+            try {
+                Map<String, Object> one = deleteJob(id);
+                deletedIds.add(id);
+                Object fb = one.get("freed_bytes");
+                if (fb instanceof Number n) {
+                    totalFreedBytes += n.longValue();
+                }
+            } catch (ApiException ae) {
+                if (ae.getStatusCode() == 409) {
+                    skippedRunningIds.add(id);
+                } else if (ae.getStatusCode() != 404) {
+                    errors.add(id + ": " + ae.getMessage());
+                }
+            } catch (Exception ex) {
+                errors.add(id + ": " + ex.getMessage());
+            }
+        }
+
+        // Nếu xóa tất cả và không còn tác vụ đang chạy: dọn luôn các thư mục/ZIP mồ côi (giữ lại .gitkeep)
+        if (deleteAll && skippedRunningIds.isEmpty()) {
+            try (Stream<Path> list = Files.list(mirrorsDir)) {
+                for (Path p : list.toList()) {
+                    if (".gitkeep".equals(p.getFileName().toString())) continue;
+                    Path norm = p.toAbsolutePath().normalize();
+                    if (norm.startsWith(mirrorsDir) && !norm.equals(mirrorsDir)) {
+                        try {
+                            totalFreedBytes += FileStorage.deleteDirectoryRecursively(norm);
+                        } catch (IOException ignored) {
+                        }
+                    }
+                }
+            } catch (IOException ignored) {
+            }
+            try (Stream<Path> list = Files.list(exportsDir)) {
+                for (Path p : list.toList()) {
+                    if (".gitkeep".equals(p.getFileName().toString())) continue;
+                    if (Files.isRegularFile(p) && p.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".zip")) {
+                        try {
+                            totalFreedBytes += Files.size(p);
+                            Files.deleteIfExists(p);
+                        } catch (IOException ignored) {
+                        }
+                    }
+                }
+            } catch (IOException ignored) {
+            }
+        }
+
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("deleted_count", deletedIds.size());
+        res.put("deleted_ids", deletedIds);
+        res.put("skipped_running_ids", skippedRunningIds);
+        res.put("errors", errors);
+        res.put("freed_bytes", totalFreedBytes);
+        return res;
     }
 
     public JobDetailDto getJobDetail(String jobId) {

@@ -275,8 +275,18 @@ public final class OfflineVerifier {
             return bRes;
         }
 
-        List<String> toCheck = htmlFiles.subList(0, Math.min(htmlFiles.size(), maxPages));
-        bRes.partialCheck = htmlFiles.size() > toCheck.size();
+        List<String> orderedHtml = new ArrayList<>(htmlFiles.size());
+        if (htmlFiles.contains("index.html")) {
+            orderedHtml.add("index.html");
+        }
+        for (String f : htmlFiles) {
+            if (!"index.html".equals(f)) {
+                orderedHtml.add(f);
+            }
+        }
+
+        List<String> toCheck = orderedHtml.subList(0, Math.min(orderedHtml.size(), maxPages));
+        bRes.partialCheck = orderedHtml.size() > toCheck.size();
 
         try (MirrorHttpServer server = new MirrorHttpServer(new ServeConfig(root, "127.0.0.1", 0))) {
             server.start();
@@ -423,6 +433,30 @@ public final class OfflineVerifier {
             sb.append("- Lỗi HTTP cục bộ (>= 400): **").append(br.totalLocalHttpErrors).append("**\n");
             sb.append("- Lỗi Console / JavaScript: **").append(br.totalConsoleErrors).append("**\n");
             sb.append("- *Lưu ý*: ").append(br.disclaimer).append('\n');
+
+            if (br.totalBlockedExternal > 0) {
+                sb.append("\n### Mẫu các request ngoài mạng bị chặn trên trình duyệt\n");
+                int shown = 0;
+                for (BrowserPageResult p : br.pages) {
+                    for (String blocked : p.blockedExternalRequests) {
+                        sb.append("- `").append(p.localPath).append("` -> `").append(blocked).append("`\n");
+                        if (++shown >= 20) break;
+                    }
+                    if (shown >= 20) break;
+                }
+            }
+            if (br.totalLocalHttpErrors > 0) {
+                sb.append("\n### Mẫu các lỗi HTTP cục bộ (>= 400)\n");
+                int shown = 0;
+                for (BrowserPageResult p : br.pages) {
+                    for (Map<String, Object> err : p.localHttpErrors) {
+                        sb.append("- `").append(p.localPath).append("` -> `")
+                                .append(err.get("url")).append("` (HTTP ").append(err.get("status")).append(")\n");
+                        if (++shown >= 20) break;
+                    }
+                    if (shown >= 20) break;
+                }
+            }
         }
         sb.append('\n');
         return sb.toString();

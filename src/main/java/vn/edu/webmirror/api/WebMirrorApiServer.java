@@ -44,13 +44,14 @@ public class WebMirrorApiServer implements AutoCloseable {
     }
 
     public WebMirrorApiServer(String host, int port, Path dataDir, Path mirrorsDir, Path exportsDir) throws IOException {
-        this.manager = new JobManager(dataDir, mirrorsDir, exportsDir);
+        this.manager = new JobManager(dataDir, mirrorsDir, exportsDir, host);
         this.server = HttpServer.create(new InetSocketAddress(host, port), 0);
         // Dùng Virtual Threads (Java 21) để các kết nối SSE dài hạn không chiếm dụng fixed pool
         this.executor = Executors.newVirtualThreadPerTaskExecutor();
         this.server.setExecutor(this.executor);
         this.server.createContext("/api/", this::handleApi);
-        this.host = server.getAddress().getHostString();
+        String rawHost = server.getAddress().getHostString();
+        this.host = ("0:0:0:0:0:0:0:0".equals(rawHost) || "::".equals(rawHost)) ? "0.0.0.0" : rawHost;
         this.port = server.getAddress().getPort();
     }
 
@@ -81,9 +82,18 @@ public class WebMirrorApiServer implements AutoCloseable {
             String query = exchange.getRequestURI().getRawQuery();
 
             if ("OPTIONS".equals(method)) {
+                addCorsHeaders(exchange);
                 exchange.sendResponseHeaders(204, -1);
                 exchange.close();
                 return;
+            }
+            addCorsHeaders(exchange);
+
+            String remoteIp = exchange.getRemoteAddress() != null && exchange.getRemoteAddress().getAddress() != null
+                    ? exchange.getRemoteAddress().getAddress().getHostAddress()
+                    : "";
+            if (!remoteIp.isEmpty() && !"127.0.0.1".equals(remoteIp) && !"0:0:0:0:0:0:0:1".equals(remoteIp)) {
+                logger.info("[LAN Client {}] {} {}", remoteIp, method, path);
             }
 
             if ("GET".equals(method) && "/api/health".equals(path)) {
@@ -103,13 +113,40 @@ public class WebMirrorApiServer implements AutoCloseable {
                 return;
             }
 
+            if ("DELETE".equals(method) && "/api/jobs".equals(path)) {
+                sendJson(exchange, 200, manager.deleteJobsBatch(null, true));
+                return;
+            }
+
+            if ("POST".equals(method) && "/api/jobs/delete-batch".equals(path)) {
+                @SuppressWarnings("unchecked")
+                Map<String, Object> body = readJsonBody(exchange, Map.class, true);
+                boolean deleteAll = body != null && Boolean.TRUE.equals(body.get("delete_all"));
+                java.util.List<String> ids = new java.util.ArrayList<>();
+                if (body != null && body.get("job_ids") instanceof java.util.List<?> rawList) {
+                    for (Object item : rawList) {
+                        if (item != null) ids.add(item.toString());
+                    }
+                }
+                sendJson(exchange, 200, manager.deleteJobsBatch(ids, deleteAll));
+                return;
+            }
+
             if (path.startsWith("/api/jobs/")) {
                 String rest = path.substring("/api/jobs/".length());
                 String[] parts = rest.split("/");
                 if (parts.length == 1 && !parts[0].isBlank()) {
                     String jobId = parts[0];
                     if ("GET".equals(method)) {
-                        sendJson(exchange, 200, manager.getJobDetail(jobId));
+                        JobDetailDto detail = manager.getJobDetail(jobId);
+                        if (detail.mirrorUrl != null) {
+                            detail.mirrorUrl = adaptMirrorUrlForClient(detail.mirrorUrl, exchange);
+                        }
+                        sendJson(exchange, 200, detail);
+                        return;
+                    }
+                    if ("DELETE".equals(method)) {
+                        sendJson(exchange, 200, manager.deleteJob(jobId));
                         return;
                     }
                 } else if (parts.length == 2 && !parts[0].isBlank()) {
@@ -135,7 +172,7 @@ public class WebMirrorApiServer implements AutoCloseable {
                         return;
                     }
                     if ("POST".equals(method) && "open-mirror".equals(action)) {
-                        String mirrorUrl = manager.openMirror(jobId);
+                        String mirrorUrl = adaptMirrorUrlForClient(manager.openMirror(jobId), exchange);
                         sendJson(exchange, 200, Map.of("mirror_url", mirrorUrl));
                         return;
                     }
@@ -284,6 +321,40 @@ public class WebMirrorApiServer implements AutoCloseable {
             out.write(bytes);
         } finally {
             exchange.close();
+        }
+    }
+
+    private static void addCorsHeaders(HttpExchange exchange) {
+        Headers h = exchange.getResponseHeaders();
+        h.set("Access-Control-Allow-Origin", "*");
+        h.set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
+        h.set("Access-Control-Allow-Headers", "Content-Type");
+    }
+
+    /**
+     * Khi Server lắng nghe trên 0.0.0.0 (LAN), chuyển host trong mirror_url về đúng địa chỉ IP/Host
+     * mà máy Client đã dùng để kết nối (dựa trên HTTP Host header) để trình duyệt trên máy Client mở được trực tiếp.
+     */
+    private static String adaptMirrorUrlForClient(String rawMirrorUrl, HttpExchange exchange) {
+        if (rawMirrorUrl == null || rawMirrorUrl.isBlank()) return rawMirrorUrl;
+        String reqHostHeader = exchange.getRequestHeaders().getFirst("Host");
+        if (reqHostHeader == null || reqHostHeader.isBlank()) return rawMirrorUrl;
+        String clientSeenHost = reqHostHeader.trim();
+        if (clientSeenHost.startsWith("[")) {
+            int close = clientSeenHost.indexOf(']');
+            if (close > 0) clientSeenHost = clientSeenHost.substring(0, close + 1);
+        } else {
+            int colon = clientSeenHost.lastIndexOf(':');
+            if (colon > 0) clientSeenHost = clientSeenHost.substring(0, colon);
+        }
+        if (clientSeenHost.isBlank()) return rawMirrorUrl;
+        try {
+            java.net.URI u = java.net.URI.create(rawMirrorUrl);
+            int p = u.getPort();
+            String path = u.getRawPath() != null && !u.getRawPath().isEmpty() ? u.getRawPath() : "/";
+            return u.getScheme() + "://" + clientSeenHost + (p > 0 ? ":" + p : "") + path;
+        } catch (Exception e) {
+            return rawMirrorUrl;
         }
     }
 

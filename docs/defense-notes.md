@@ -40,3 +40,10 @@
 ### 1.7. SQLite WAL & Bảo toàn Nội dung gốc (`raw_sources`)
 - Cả `var/data/jobs.sqlite` và `.webmirror_checkpoint.sqlite` đều bật `PRAGMA journal_mode=WAL;`.
 - Bảng `raw_sources` lưu nội dung HTML/CSS gốc trước khi rewrite. Khi Resume hoặc Retry nhiều lần, Giai đoạn 2 luôn viết lại từ `raw_sources`, khắc phục triệt để lỗi rewrite chồng trên tệp đã sửa.
+
+### 1.8. Cô lập Ngoại tuyến cho Website Hiện đại (SSR Hydration, Tài nguyên Lỗi Nguồn & Offline Runtime Guard)
+- **Phân tách tài nguyên ngoài phạm vi (`skipped`) và tài nguyên chết từ máy chủ nguồn (`failed`)**:
+  - Tài nguyên CDN ngoài phạm vi chưa được cấp phép vẫn giữ URL `http(s)://...` để `OfflineVerifier` cảnh báo trung thực.
+  - Tài nguyên đã nằm trong phạm vi tải nhưng chính máy chủ gốc trả về `HTTP 404/410` hoặc chết kết nối (`ConnectException`) sau khi đã retry sẽ được `LinkRewriter` trung hòa an toàn (thay ảnh/nền bằng ảnh GIF 1×1 `data:` nội tuyến, loại bỏ rule `@font-face` hỏng hoàn toàn, lưu vết gốc vào `data-webmirror-failed-*`), giúp trình duyệt không phát sinh kết nối rò rỉ ra Internet khi xem ngoại tuyến.
+- **Trích xuất & Khôi phục tĩnh dữ liệu SSR (`__NEXT_DATA__`)**: `HtmlParserUtil` quét cây JSON trạng thái SSR để tải đầy đủ ảnh bài viết/logo nhà xuất bản ẩn dưới placeholder `data:image/gif` + `opacity-0`, sau đó `LinkRewriter` điền trực tiếp đường dẫn cục bộ vào DOM tĩnh và đóng băng các gói JS Hydration/Tracker (`type="application/x-webmirror-inactive"` vẫn giữ nguyên `src` cục bộ để kiểm chứng tệp), ngăn React Hydration ném lỗi `#418/#425` và ghi đè ngược DOM cục bộ thành URL online.
+- **Offline Runtime Guard**: Một script bảo vệ nhỏ ở đầu `<head>` cô lập các lệnh gọi runtime của JS (`fetch`, `XMLHttpRequest`, `navigator.sendBeacon`, `new Image()`, chèn `<script>`/`<iframe>` động) nếu đích đến nằm ngoài `window.location.origin`, trong khi giữ nguyên 100% hoạt động của tài nguyên và script cùng origin cục bộ.

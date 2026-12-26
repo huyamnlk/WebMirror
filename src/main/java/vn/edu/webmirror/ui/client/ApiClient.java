@@ -156,6 +156,32 @@ public class ApiClient implements AutoCloseable {
         return resp.body();
     }
 
+    public Map<String, Object> deleteJob(String jobId) throws IOException, InterruptedException {
+        HttpRequest req = HttpRequest.newBuilder(URI.create(baseUrl + "/api/jobs/" + jobId))
+                .DELETE()
+                .timeout(Duration.ofMinutes(2))
+                .build();
+        HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
+        ensureOk(resp);
+        return JsonUtil.MAPPER.readValue(resp.body(), new TypeReference<>() {});
+    }
+
+    public Map<String, Object> deleteJobsBatch(List<String> jobIds, boolean deleteAll)
+            throws IOException, InterruptedException {
+        Map<String, Object> payload = new java.util.LinkedHashMap<>();
+        payload.put("job_ids", jobIds != null ? jobIds : List.of());
+        payload.put("delete_all", deleteAll);
+        String json = JsonUtil.MAPPER.writeValueAsString(payload);
+        HttpRequest req = HttpRequest.newBuilder(URI.create(baseUrl + "/api/jobs/delete-batch"))
+                .POST(HttpRequest.BodyPublishers.ofString(json, StandardCharsets.UTF_8))
+                .header("Content-Type", "application/json")
+                .timeout(Duration.ofMinutes(3))
+                .build();
+        HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
+        ensureOk(resp);
+        return JsonUtil.MAPPER.readValue(resp.body(), new TypeReference<>() {});
+    }
+
     public SseHandle subscribeEvents(
             String jobId,
             Consumer<ProgressEvent> onEvent,
